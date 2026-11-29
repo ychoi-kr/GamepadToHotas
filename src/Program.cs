@@ -14,10 +14,44 @@ namespace GamepadToHotas
                 return RunSelfTest();
             }
 
+            if (args != null && args.Length >= 2 && string.Equals(args[0], "--test-hud", StringComparison.OrdinalIgnoreCase))
+            {
+                return RunHudTest(args);
+            }
+
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             Application.Run(new MainForm());
             return 0;
+        }
+
+        private static int RunHudTest(string[] args)
+        {
+            try
+            {
+                var lines = new System.Collections.Generic.List<string>();
+                using (var detector = new HelicopterHudDetector())
+                {
+                    for (int i = 1; i < args.Length; i++)
+                    {
+                        string path = args[i];
+                        using (var bmp = new System.Drawing.Bitmap(path))
+                        {
+                            bool detected = detector.AnalyzeFullFrame(bmp);
+                            lines.Add(string.Format("{0} => {1}", System.IO.Path.GetFileName(path), detected));
+                        }
+                    }
+                }
+                string outPath = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "hudtest_result.txt");
+                System.IO.File.WriteAllLines(outPath, lines.ToArray());
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                string outPath = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "hudtest_result.txt");
+                System.IO.File.WriteAllText(outPath, "ERROR: " + ex);
+                return 1;
+            }
         }
 
         private static int RunSelfTest()
@@ -63,10 +97,27 @@ namespace GamepadToHotas
                     }
                 }
 
+                // 4. Verify OverlaySettings defaults & clamping + HelicopterHudDetector negative controls
+                var ovTest = new OverlaySettings();
+                ovTest.boxSize = 999;
+                ovTest.opacity = 5.0;
+                ovTest.Clamp();
+                bool ovClampOk = (ovTest.boxSize == 240 && ovTest.opacity <= 1.0 && ovTest.mode == OverlayMode.AutoHelicopterHud);
+
+                bool hudNegOk = false;
+                using (var det = new HelicopterHudDetector())
+                using (var blackBmp = new System.Drawing.Bitmap(1920, 1080))
+                using (var whiteBmp = new System.Drawing.Bitmap(1920, 1080))
+                {
+                    using (var g = System.Drawing.Graphics.FromImage(blackBmp)) { g.Clear(System.Drawing.Color.Black); }
+                    using (var g = System.Drawing.Graphics.FromImage(whiteBmp)) { g.Clear(System.Drawing.Color.White); }
+                    hudNegOk = (!det.AnalyzeFullFrame(blackBmp) && !det.AnalyzeFullFrame(whiteBmp));
+                }
+
                 string reportPath = System.IO.Path.Combine(baseDir, "selftest_result.txt");
                 System.IO.File.WriteAllText(reportPath, string.Format(
-                    "OK | Profile={0} | Z={1} | X={2} | Idle14_15={3}_{4} | Up15={5} | Down14={6} | Btn1={7} | POV1={8}",
-                    profile.profileId, snapUp.Axes["Z"], snapUp.Axes["X"], idleBtn14, idleBtn15, snapUp.Buttons[14], snapDown.Buttons[13], snapUp.Buttons[0], snapUp.ContPovs[0]));
+                    "OK | Profile={0} | Z={1} | X={2} | Idle14_15={3}_{4} | Up15={5} | Down14={6} | Btn1={7} | POV1={8} | OverlayClamp={9} | HudNeg={10}",
+                    profile.profileId, snapUp.Axes["Z"], snapUp.Axes["X"], idleBtn14, idleBtn15, snapUp.Buttons[14], snapDown.Buttons[13], snapUp.Buttons[0], snapUp.ContPovs[0], ovClampOk, hudNegOk));
                 return 0;
             }
             catch (Exception ex)

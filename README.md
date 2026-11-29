@@ -14,6 +14,7 @@ Instead of installing and configuring multiple heavy remapping tools, GamepadToH
 - **One-Click vJoy Auto-Configuration**: Automatically configures vJoy Device #1 (8 Axes, 16 Buttons, 1 Continuous POV Hat) directly from the app—no need to open `vJoyConf`.
 - **Directional 3-Second "Solo Bind" Helper**: Prevents the common issue where games detect your physical gamepad input before the virtual vJoy input during keybinding. Click **[Bind - (Dn)]** / **[Bind + (Up)]** next to an axis (or click any button cell) in the app, click the control slot in-game, and the app emits only the virtual HOTAS signal.
 - **Instant Pause Toggle (`Back + Start`)**: Press `Back + Start` on your gamepad simultaneously (with audio beep feedback) to pause virtual HOTAS output.
+- **Built-in Liftoff-Style Stick Overlay**: Minimal transparent-background, crisp white-circle Mode 2 dual-stick overlay (`UpdateLayeredWindow`, click-through, zero focus stealing). Supports **Auto (Wardogs Heli HUD)** (automatically detects *Wardogs*' bottom-center `SPD + ALT/AGL/ASL` helicopter HUD via lightweight screen sampling), **Follow Bridge (`Back + Start`)**, **Manual Toggle (`Back + R3` or `Ctrl + Shift + O`)**, **Always On**, and **Off** modes, plus drag-to-move and scroll-to-resize positioning saved to `overlay_settings.json`.
 - **Data-Driven JSON Profiles**: All controller mappings live in `profiles/*.json`. Add or tweak controller layouts without recompiling.
 
 ---

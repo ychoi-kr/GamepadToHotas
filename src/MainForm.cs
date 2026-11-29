@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -10,7 +11,19 @@ namespace GamepadToHotas
 {
     public class MainForm : Form
     {
+        private const int WM_HOTKEY = 0x0312;
+        private const int HOTKEY_OVERLAY_TOGGLE = 0x4754;
+        private const uint MOD_CONTROL = 0x0002;
+        private const uint MOD_SHIFT = 0x0004;
+
+        [DllImport("user32.dll")]
+        private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+
+        [DllImport("user32.dll")]
+        private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
         private readonly string _profilesDir;
+        private readonly string _overlaySettingsPath;
         private List<ControllerProfile> _profiles = new List<ControllerProfile>();
         private ControllerProfile _currentProfile;
 
@@ -19,11 +32,22 @@ namespace GamepadToHotas
         private readonly VJoyOutput _vjoy = new VJoyOutput();
         private readonly MappingEngine _engine = new MappingEngine();
 
-        private NormalizedControllerState _latestInput = new NormalizedControllerState();
-        private VJoyStateSnapshot _latestOutput = new VJoyStateSnapshot();
+        private volatile NormalizedControllerState _latestInput = new NormalizedControllerState();
+        private volatile VJoyStateSnapshot _latestOutput = new VJoyStateSnapshot();
 
         private Thread _workerThread;
         private volatile bool _running = true;
+
+        // Stick Overlay
+        private OverlaySettings _overlaySettings;
+        private StickOverlayForm _overlayForm;
+        private readonly HelicopterHudDetector _hudDetector = new HelicopterHudDetector();
+        private Thread _hudThread;
+        private System.Windows.Forms.Timer _overlayTimer;
+        private volatile bool _overlayManualVisible = false;
+        private bool _overlayComboWasDown = false;
+        private bool _suppressOverlayUiEvents = false;
+        private bool _hotkeyRegistered = false;
 
         // UI Controls
         private ComboBox _cboProfiles;
@@ -31,6 +55,13 @@ namespace GamepadToHotas
         private Label _lblVJoyStatus;
         private Button _btnAutoConfigureVJoy;
         private Button _btnTogglePause;
+        private ComboBox _cboOverlayMode;
+        private Button _btnOverlayToggleNow;
+        private Button _btnOverlayMove;
+        private ComboBox _cboOverlaySize;
+        private ComboBox _cboOverlayOpacity;
+        private CheckBox _chkOverlayTrail;
+        private Button _btnOverlayResetPos;
         private Label _lblPulseBanner;
         private Panel _pnlAxesList;
         private FlowLayoutPanel _pnlButtonsGrid;
@@ -143,8 +174,8 @@ namespace GamepadToHotas
         public MainForm()
         {
             Text = "GamepadToHOTAS - Mode 2 Virtual HOTAS Bridge (vJoy)";
-            Size = new Size(880, 720);
-            MinimumSize = new Size(840, 660);
+            Size = new Size(880, 764);
+            MinimumSize = new Size(860, 704);
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Color.FromArgb(24, 26, 32);
             ForeColor = Color.FromArgb(230, 234, 240);
@@ -157,13 +188,40 @@ namespace GamepadToHotas
                 Directory.CreateDirectory(_profilesDir);
             }
 
+            _overlaySettingsPath = Path.Combine(baseDir, "overlay_settings.json");
+            _overlaySettings = OverlaySettings.LoadOrDefault(_overlaySettingsPath);
+
             BuildUi();
+            InitializeOverlay();
             LoadProfiles();
             StartWorkerThread();
 
             _uiTimer = new System.Windows.Forms.Timer { Interval = 33 }; // ~30 FPS UI refresh
             _uiTimer.Tick += OnUiTimerTick;
             _uiTimer.Start();
+
+            _overlayTimer = new System.Windows.Forms.Timer { Interval = 16 }; // ~60 FPS stick overlay refresh
+            _overlayTimer.Tick += OnOverlayTimerTick;
+            _overlayTimer.Start();
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            if (!_hotkeyRegistered)
+            {
+                _hotkeyRegistered = RegisterHotKey(Handle, HOTKEY_OVERLAY_TOGGLE, MOD_CONTROL | MOD_SHIFT, (uint)Keys.O);
+            }
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WM_HOTKEY && m.WParam.ToInt32() == HOTKEY_OVERLAY_TOGGLE)
+            {
+                ToggleOverlayByHotkey();
+                return;
+            }
+            base.WndProc(ref m);
         }
 
         private void BuildUi()
@@ -246,7 +304,168 @@ namespace GamepadToHotas
                 _lblInputStatus, _btnTogglePause, _lblVJoyStatus, _btnAutoConfigureVJoy
             });
 
-            // 2. Solo Binding Helper Banner
+            // 2. Liftoff-style Stick Overlay Bar
+            var pnlOverlayBar = new Panel
+            {
+                Dock = DockStyle.Top,
+                Height = 42,
+                BackColor = Color.FromArgb(26, 30, 39)
+            };
+
+            var lblOverlay = new Label
+            {
+                Text = "Overlay:",
+                Location = new Point(14, 12),
+                AutoSize = true,
+                ForeColor = Color.FromArgb(160, 175, 195)
+            };
+
+            _cboOverlayMode = new ComboBox
+            {
+                Location = new Point(70, 8),
+                Width = 220,
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                BackColor = Color.FromArgb(45, 49, 62),
+                ForeColor = Color.White,
+                FlatStyle = FlatStyle.Flat
+            };
+            _cboOverlayMode.Items.AddRange(new object[]
+            {
+                "Auto (Wardogs Heli HUD)",
+                "Follow Bridge (Back+Start)",
+                "Manual (Back+R3 / Ctrl+Shift+O)",
+                "Always On",
+                "Off"
+            });
+            _cboOverlayMode.SelectedIndexChanged += (s, e) =>
+            {
+                if (_suppressOverlayUiEvents) return;
+                switch (_cboOverlayMode.SelectedIndex)
+                {
+                    case 0: _overlaySettings.mode = OverlayMode.AutoHelicopterHud; break;
+                    case 1: _overlaySettings.mode = OverlayMode.FollowBridge; break;
+                    case 2:
+                        _overlaySettings.mode = OverlayMode.ManualToggle;
+                        _overlayManualVisible = true;
+                        break;
+                    case 3: _overlaySettings.mode = OverlayMode.AlwaysOn; break;
+                    default: _overlaySettings.mode = OverlayMode.Off; break;
+                }
+                SaveOverlaySettingsSafe();
+                UpdateOverlayStatusButton();
+            };
+
+            _btnOverlayToggleNow = CreateStyledButton("ON", new Point(296, 7), new Size(66, 26), Color.FromArgb(45, 95, 75));
+            _btnOverlayToggleNow.Font = new Font("Segoe UI", 8.5f, FontStyle.Bold);
+            _btnOverlayToggleNow.Click += (s, e) => ToggleOverlayByHotkey();
+
+            _btnOverlayMove = CreateStyledButton("Move / Resize", new Point(368, 7), new Size(104, 26), Color.FromArgb(55, 62, 78));
+            _btnOverlayMove.Font = new Font("Segoe UI", 8.5f, FontStyle.Regular);
+            _btnOverlayMove.Click += (s, e) =>
+            {
+                if (_overlayForm == null) return;
+                bool nextLocked = !_overlayForm.IsLocked;
+                _overlayForm.SetLocked(nextLocked);
+                UpdateOverlayMoveButton();
+                UpdateOverlayStatusButton();
+            };
+
+            var lblOvSize = new Label
+            {
+                Text = "Size:",
+                Location = new Point(480, 12),
+                AutoSize = true,
+                ForeColor = Color.FromArgb(160, 175, 195)
+            };
+
+            _cboOverlaySize = new ComboBox
+            {
+                Location = new Point(514, 8),
+                Width = 72,
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                BackColor = Color.FromArgb(45, 49, 62),
+                ForeColor = Color.White,
+                FlatStyle = FlatStyle.Flat
+            };
+            _cboOverlaySize.Items.AddRange(new object[] { "100px", "130px", "165px", "200px" });
+            _cboOverlaySize.SelectedIndexChanged += (s, e) =>
+            {
+                if (_suppressOverlayUiEvents || _overlayForm == null) return;
+                int[] sizes = { 100, 130, 165, 200 };
+                int idx = _cboOverlaySize.SelectedIndex;
+                if (idx >= 0 && idx < sizes.Length)
+                {
+                    _overlaySettings.boxSize = sizes[idx];
+                    _overlayForm.ApplyGeometryFromSettings(false);
+                    _overlayForm.ForceRedraw();
+                    SaveOverlaySettingsSafe();
+                }
+            };
+
+            var lblOvAlpha = new Label
+            {
+                Text = "Alpha:",
+                Location = new Point(592, 12),
+                AutoSize = true,
+                ForeColor = Color.FromArgb(160, 175, 195)
+            };
+
+            _cboOverlayOpacity = new ComboBox
+            {
+                Location = new Point(634, 8),
+                Width = 60,
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                BackColor = Color.FromArgb(45, 49, 62),
+                ForeColor = Color.White,
+                FlatStyle = FlatStyle.Flat
+            };
+            _cboOverlayOpacity.Items.AddRange(new object[] { "50%", "75%", "90%", "100%" });
+            _cboOverlayOpacity.SelectedIndexChanged += (s, e) =>
+            {
+                if (_suppressOverlayUiEvents || _overlayForm == null) return;
+                double[] alphas = { 0.50, 0.75, 0.90, 1.00 };
+                int idx = _cboOverlayOpacity.SelectedIndex;
+                if (idx >= 0 && idx < alphas.Length)
+                {
+                    _overlaySettings.opacity = alphas[idx];
+                    _overlayForm.ForceRedraw();
+                    SaveOverlaySettingsSafe();
+                }
+            };
+
+            _chkOverlayTrail = new CheckBox
+            {
+                Text = "Trail",
+                Location = new Point(702, 10),
+                Size = new Size(54, 22),
+                ForeColor = Color.FromArgb(200, 210, 225)
+            };
+            _chkOverlayTrail.CheckedChanged += (s, e) =>
+            {
+                if (_suppressOverlayUiEvents || _overlayForm == null) return;
+                _overlaySettings.showTrail = _chkOverlayTrail.Checked;
+                _overlayForm.ForceRedraw();
+                SaveOverlaySettingsSafe();
+            };
+
+            _btnOverlayResetPos = CreateStyledButton("Reset Pos", new Point(760, 7), new Size(79, 26), Color.FromArgb(55, 62, 78));
+            _btnOverlayResetPos.Font = new Font("Segoe UI", 8.5f, FontStyle.Regular);
+            _btnOverlayResetPos.Click += (s, e) =>
+            {
+                if (_overlayForm != null)
+                {
+                    _overlayForm.ResetToDefaultPosition(true);
+                }
+            };
+
+            pnlOverlayBar.Controls.AddRange(new Control[]
+            {
+                lblOverlay, _cboOverlayMode, _btnOverlayToggleNow, _btnOverlayMove,
+                lblOvSize, _cboOverlaySize, lblOvAlpha, _cboOverlayOpacity,
+                _chkOverlayTrail, _btnOverlayResetPos
+            });
+
+            // 3. Solo Binding Helper Banner
             _lblPulseBanner = new Label
             {
                 Dock = DockStyle.Top,
@@ -266,7 +485,7 @@ namespace GamepadToHotas
                 }
             };
 
-            // 3. Main Content Container
+            // 4. Main Content Container
             var pnlMain = new Panel
             {
                 Dock = DockStyle.Fill,
@@ -318,7 +537,153 @@ namespace GamepadToHotas
 
             Controls.Add(pnlMain);
             Controls.Add(_lblPulseBanner);
+            Controls.Add(pnlOverlayBar);
             Controls.Add(pnlHeader);
+        }
+
+        private void InitializeOverlay()
+        {
+            _overlayForm = new StickOverlayForm(_overlaySettings);
+            _overlayForm.SettingsChanged += () =>
+            {
+                SaveOverlaySettingsSafe();
+                if (IsHandleCreated && !IsDisposed)
+                {
+                    SyncOverlayUiControls();
+                }
+            };
+            SyncOverlayUiControls();
+        }
+
+        private void SyncOverlayUiControls()
+        {
+            _suppressOverlayUiEvents = true;
+            try
+            {
+                if (string.Equals(_overlaySettings.mode, OverlayMode.AutoHelicopterHud, StringComparison.OrdinalIgnoreCase))
+                    _cboOverlayMode.SelectedIndex = 0;
+                else if (string.Equals(_overlaySettings.mode, OverlayMode.FollowBridge, StringComparison.OrdinalIgnoreCase))
+                    _cboOverlayMode.SelectedIndex = 1;
+                else if (string.Equals(_overlaySettings.mode, OverlayMode.ManualToggle, StringComparison.OrdinalIgnoreCase))
+                    _cboOverlayMode.SelectedIndex = 2;
+                else if (string.Equals(_overlaySettings.mode, OverlayMode.AlwaysOn, StringComparison.OrdinalIgnoreCase))
+                    _cboOverlayMode.SelectedIndex = 3;
+                else
+                    _cboOverlayMode.SelectedIndex = 4;
+
+                int[] sizes = { 100, 130, 165, 200 };
+                int bestSizeIdx = 1;
+                int bestSizeDiff = int.MaxValue;
+                for (int i = 0; i < sizes.Length; i++)
+                {
+                    int diff = Math.Abs(_overlaySettings.boxSize - sizes[i]);
+                    if (diff < bestSizeDiff) { bestSizeDiff = diff; bestSizeIdx = i; }
+                }
+                _cboOverlaySize.SelectedIndex = bestSizeIdx;
+
+                double[] alphas = { 0.50, 0.75, 0.90, 1.00 };
+                int bestAlphaIdx = 2;
+                double bestAlphaDiff = double.MaxValue;
+                for (int i = 0; i < alphas.Length; i++)
+                {
+                    double diff = Math.Abs(_overlaySettings.opacity - alphas[i]);
+                    if (diff < bestAlphaDiff) { bestAlphaDiff = diff; bestAlphaIdx = i; }
+                }
+                _cboOverlayOpacity.SelectedIndex = bestAlphaIdx;
+
+                _chkOverlayTrail.Checked = _overlaySettings.showTrail;
+                UpdateOverlayMoveButton();
+                UpdateOverlayStatusButton();
+            }
+            finally
+            {
+                _suppressOverlayUiEvents = false;
+            }
+        }
+
+        private void UpdateOverlayMoveButton()
+        {
+            if (_overlayForm == null || _btnOverlayMove == null) return;
+            if (_overlayForm.IsLocked)
+            {
+                _btnOverlayMove.Text = "Move / Resize";
+                _btnOverlayMove.BackColor = Color.FromArgb(55, 62, 78);
+            }
+            else
+            {
+                _btnOverlayMove.Text = "Lock Position";
+                _btnOverlayMove.BackColor = Color.FromArgb(185, 115, 30);
+            }
+        }
+
+        private bool ComputeShouldShowOverlay()
+        {
+            if (_overlayForm != null && !_overlayForm.IsLocked) return true;
+            if (string.Equals(_overlaySettings.mode, OverlayMode.AutoHelicopterHud, StringComparison.OrdinalIgnoreCase)) return _hudDetector.IsHelicopterDetected;
+            if (string.Equals(_overlaySettings.mode, OverlayMode.AlwaysOn, StringComparison.OrdinalIgnoreCase)) return true;
+            if (string.Equals(_overlaySettings.mode, OverlayMode.FollowBridge, StringComparison.OrdinalIgnoreCase)) return !_engine.IsPaused;
+            if (string.Equals(_overlaySettings.mode, OverlayMode.ManualToggle, StringComparison.OrdinalIgnoreCase)) return _overlayManualVisible;
+            return false;
+        }
+
+        private void UpdateOverlayStatusButton()
+        {
+            if (_btnOverlayToggleNow == null) return;
+            bool visible = ComputeShouldShowOverlay();
+            bool isAutoHud = string.Equals(_overlaySettings.mode, OverlayMode.AutoHelicopterHud, StringComparison.OrdinalIgnoreCase);
+
+            if (isAutoHud)
+            {
+                if (visible)
+                {
+                    _btnOverlayToggleNow.Text = "HELI";
+                    _btnOverlayToggleNow.BackColor = Color.FromArgb(42, 125, 82);
+                }
+                else
+                {
+                    _btnOverlayToggleNow.Text = "WAIT";
+                    _btnOverlayToggleNow.BackColor = Color.FromArgb(62, 68, 82);
+                }
+            }
+            else if (visible)
+            {
+                _btnOverlayToggleNow.Text = "ON";
+                _btnOverlayToggleNow.BackColor = Color.FromArgb(42, 115, 78);
+            }
+            else
+            {
+                _btnOverlayToggleNow.Text = "OFF";
+                _btnOverlayToggleNow.BackColor = Color.FromArgb(95, 55, 55);
+            }
+        }
+
+        private void ToggleOverlayByHotkey()
+        {
+            if (string.Equals(_overlaySettings.mode, OverlayMode.ManualToggle, StringComparison.OrdinalIgnoreCase))
+            {
+                _overlayManualVisible = !_overlayManualVisible;
+            }
+            else
+            {
+                bool currentlyVisible = ComputeShouldShowOverlay();
+                _overlayManualVisible = !currentlyVisible;
+                _overlaySettings.mode = OverlayMode.ManualToggle;
+                SaveOverlaySettingsSafe();
+                SyncOverlayUiControls();
+            }
+            UpdateOverlayStatusButton();
+        }
+
+        private void SaveOverlaySettingsSafe()
+        {
+            try
+            {
+                if (_overlaySettings != null)
+                {
+                    _overlaySettings.Save(_overlaySettingsPath);
+                }
+            }
+            catch { }
         }
 
         private Button CreateStyledButton(string text, Point location, Size size, Color backColor)
@@ -562,6 +927,31 @@ namespace GamepadToHotas
                 Priority = ThreadPriority.Highest
             };
             _workerThread.Start();
+
+            _hudThread = new Thread(HudDetectionLoop)
+            {
+                IsBackground = true,
+                Priority = ThreadPriority.BelowNormal
+            };
+            _hudThread.Start();
+        }
+
+        private void HudDetectionLoop()
+        {
+            while (_running)
+            {
+                var ov = _overlaySettings;
+                if (ov != null && string.Equals(ov.mode, OverlayMode.AutoHelicopterHud, StringComparison.OrdinalIgnoreCase))
+                {
+                    _hudDetector.PollOnce();
+                    Thread.Sleep(250);
+                }
+                else
+                {
+                    _hudDetector.ResetState();
+                    Thread.Sleep(400);
+                }
+            }
         }
 
         private void WorkerLoop()
@@ -616,12 +1006,90 @@ namespace GamepadToHotas
                     var outState = _engine.Evaluate(inputState, profile);
                     _vjoy.ApplyState(outState);
 
+                    // Check optional ManualToggle gamepad combo (default: Back + RightThumb / R3)
+                    CheckOverlayToggleCombo(inputState);
+
                     _latestInput = inputState;
                     _latestOutput = outState;
                 }
 
                 Thread.Sleep(sleepMs);
             }
+        }
+
+        private void CheckOverlayToggleCombo(NormalizedControllerState input)
+        {
+            var ov = _overlaySettings;
+            if (ov == null ||
+                !string.Equals(ov.mode, OverlayMode.ManualToggle, StringComparison.OrdinalIgnoreCase) ||
+                input == null || !input.IsConnected ||
+                ov.toggleCombo == null || ov.toggleCombo.Count < 2)
+            {
+                _overlayComboWasDown = false;
+                return;
+            }
+
+            bool allDown = true;
+            for (int i = 0; i < ov.toggleCombo.Count; i++)
+            {
+                if (!input.IsPressed(ov.toggleCombo[i]))
+                {
+                    allDown = false;
+                    break;
+                }
+            }
+
+            if (allDown && !_overlayComboWasDown)
+            {
+                _overlayManualVisible = !_overlayManualVisible;
+                try { System.Media.SystemSounds.Asterisk.Play(); } catch { }
+            }
+            _overlayComboWasDown = allDown;
+        }
+
+        private void OnOverlayTimerTick(object sender, EventArgs e)
+        {
+            if (_overlayForm == null || _overlayForm.IsDisposed) return;
+
+            bool shouldShow = ComputeShouldShowOverlay();
+            _overlayForm.SetOverlayVisible(shouldShow);
+            if (!shouldShow) return;
+
+            var inp = _latestInput;
+            double lx = 0.0;
+            double ly = 0.0;
+            double rx = 0.0;
+            double ry = 0.0;
+
+            if (inp != null && inp.IsConnected)
+            {
+                lx = inp.GetAxis("LeftThumbX");
+                ly = inp.GetAxis("LeftThumbY");
+                rx = inp.GetAxis("RightThumbX");
+                ry = inp.GetAxis("RightThumbY");
+
+                // If active profile uses TriggersCombined for Yaw/Rudder (Rz), reflect trigger yaw on left gimbal X when pressed
+                var prof = _currentProfile;
+                if (prof != null && prof.axes != null)
+                {
+                    for (int i = 0; i < prof.axes.Count; i++)
+                    {
+                        var rule = prof.axes[i];
+                        if (string.Equals(rule.target, "Rz", StringComparison.OrdinalIgnoreCase) &&
+                            string.Equals(rule.source, "TriggersCombined", StringComparison.OrdinalIgnoreCase))
+                        {
+                            double trigYaw = inp.GetAxis("TriggersCombined");
+                            if (Math.Abs(trigYaw) > 0.01)
+                            {
+                                lx = trigYaw;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+
+            _overlayForm.UpdateStickState(lx, ly, rx, ry);
         }
 
         private void OnUiTimerTick(object sender, EventArgs e)
@@ -705,6 +1173,8 @@ namespace GamepadToHotas
                 _btnTogglePause.BackColor = Color.FromArgb(42, 95, 68);
             }
 
+            UpdateOverlayStatusButton();
+
             if (_currentProfile != null && _currentProfile.vjoyTarget != null)
             {
                 uint devId = _currentProfile.vjoyTarget.deviceId;
@@ -732,11 +1202,27 @@ namespace GamepadToHotas
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
             _running = false;
-            _uiTimer.Stop();
+            if (_overlayTimer != null) _overlayTimer.Stop();
+            if (_uiTimer != null) _uiTimer.Stop();
+            if (_hotkeyRegistered && IsHandleCreated)
+            {
+                try { UnregisterHotKey(Handle, HOTKEY_OVERLAY_TOGGLE); } catch { }
+                _hotkeyRegistered = false;
+            }
+            if (_overlayForm != null && !_overlayForm.IsDisposed)
+            {
+                try { _overlayForm.Close(); _overlayForm.Dispose(); } catch { }
+                _overlayForm = null;
+            }
             if (_workerThread != null && _workerThread.IsAlive)
             {
                 try { _workerThread.Join(200); } catch { }
             }
+            if (_hudThread != null && _hudThread.IsAlive)
+            {
+                try { _hudThread.Join(350); } catch { }
+            }
+            _hudDetector.Dispose();
             _vjoy.Dispose();
             base.OnFormClosing(e);
         }

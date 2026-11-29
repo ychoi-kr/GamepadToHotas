@@ -5,6 +5,7 @@
 *.pdb
 *.obj
 selftest_result.txt
+overlay_settings.json
 
 # OS / Editor files
 .vs/
