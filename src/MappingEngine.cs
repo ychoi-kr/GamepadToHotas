@@ -28,22 +28,48 @@ namespace GamepadToHotas
     /// </summary>
     public class MappingEngine
     {
-        public bool IsPaused { get; set; }
+        private volatile bool _isPaused = false;
         private bool _comboWasDown = false;
-        private SoloBindingPulse _activePulse = null;
+        private volatile SoloBindingPulse _activePulse = null;
+        private readonly object _latchLock = new object();
         private readonly Dictionary<string, bool> _groundLatchedAxes = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+
+        public event Action<bool, string, string> PauseChanged;
+
+        public bool IsPaused
+        {
+            get { return _isPaused; }
+            set { SetPaused(value, "Property", null); }
+        }
+
+        public void SetPaused(bool paused, string source, string details)
+        {
+            if (_isPaused == paused) return;
+            _isPaused = paused;
+            var handler = PauseChanged;
+            if (handler != null)
+            {
+                try { handler(paused, source, details); } catch { }
+            }
+        }
 
         public bool IsAxisGroundLatched(string targetAxis)
         {
             if (string.IsNullOrEmpty(targetAxis)) return false;
-            bool latched;
-            return _groundLatchedAxes.TryGetValue(targetAxis, out latched) && latched;
+            lock (_latchLock)
+            {
+                bool latched;
+                return _groundLatchedAxes.TryGetValue(targetAxis, out latched) && latched;
+            }
         }
 
         public void SetAxisGroundLatched(string targetAxis, bool latched)
         {
             if (string.IsNullOrEmpty(targetAxis)) return;
-            _groundLatchedAxes[targetAxis] = latched;
+            lock (_latchLock)
+            {
+                _groundLatchedAxes[targetAxis] = latched;
+            }
         }
 
         public void CancelBindPulse()
@@ -144,8 +170,9 @@ namespace GamepadToHotas
 
                 if (allDown && !_comboWasDown)
                 {
-                    IsPaused = !IsPaused;
-                    System.Media.SystemSounds.Beep.Play();
+                    string comboDesc = string.Join("+", profile.input.passthroughToggleCombo.ToArray());
+                    SetPaused(!_isPaused, "GamepadCombo", comboDesc);
+                    try { System.Media.SystemSounds.Beep.Play(); } catch { }
                 }
                 _comboWasDown = allDown;
             }
@@ -266,21 +293,24 @@ namespace GamepadToHotas
                     if (rule.groundLatch)
                     {
                         bool latched;
-                        if (!_groundLatchedAxes.TryGetValue(rule.target, out latched))
+                        lock (_latchLock)
                         {
-                            latched = true;
-                            _groundLatchedAxes[rule.target] = true;
-                        }
+                            if (!_groundLatchedAxes.TryGetValue(rule.target, out latched))
+                            {
+                                latched = true;
+                                _groundLatchedAxes[rule.target] = true;
+                            }
 
-                        if (raw <= -0.85)
-                        {
-                            latched = true;
-                            _groundLatchedAxes[rule.target] = true;
-                        }
-                        else if (raw >= 0.20)
-                        {
-                            latched = false;
-                            _groundLatchedAxes[rule.target] = false;
+                            if (raw <= -0.85)
+                            {
+                                latched = true;
+                                _groundLatchedAxes[rule.target] = true;
+                            }
+                            else if (raw >= 0.20)
+                            {
+                                latched = false;
+                                _groundLatchedAxes[rule.target] = false;
+                            }
                         }
 
                         if (latched)
@@ -290,7 +320,10 @@ namespace GamepadToHotas
                     }
                     else
                     {
-                        _groundLatchedAxes[rule.target] = false;
+                        lock (_latchLock)
+                        {
+                            _groundLatchedAxes[rule.target] = false;
+                        }
                     }
 
                     // Convert [-1.0, +1.0] to vJoy [1, 32768] centered at 16384

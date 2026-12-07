@@ -116,8 +116,10 @@ namespace GamepadToHotas
         private Point _dragStartCursor;
         private Point _dragStartLocation;
         private int _topmostTickCounter = 0;
+        private string _statusBadge = null;
 
         public event Action SettingsChanged;
+        public event Action<string> WindowOperationPerformed;
 
         public bool IsLocked
         {
@@ -286,6 +288,7 @@ namespace GamepadToHotas
                     _isShown = true;
                     _needsRedraw = true;
                     RenderLayeredFrame();
+                    NotifyWindowOp("ShowNoActivate");
                     ShowWindow(Handle, SW_SHOWNOACTIVATE);
                     SetWindowPos(Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 }
@@ -297,8 +300,31 @@ namespace GamepadToHotas
                     _isShown = false;
                     _leftTrail.Clear();
                     _rightTrail.Clear();
+                    NotifyWindowOp("Hide");
                     ShowWindow(Handle, SW_HIDE);
                 }
+            }
+        }
+
+        public void SetStatusBadge(string badge)
+        {
+            if (!string.Equals(_statusBadge, badge, StringComparison.Ordinal))
+            {
+                _statusBadge = badge;
+                _needsRedraw = true;
+                if (_isShown)
+                {
+                    RenderLayeredFrame();
+                }
+            }
+        }
+
+        private void NotifyWindowOp(string op)
+        {
+            var handler = WindowOperationPerformed;
+            if (handler != null)
+            {
+                try { handler(op); } catch { }
             }
         }
 
@@ -356,6 +382,7 @@ namespace GamepadToHotas
                 _topmostTickCounter = 0;
                 if (IsHandleCreated)
                 {
+                    NotifyWindowOp("ReassertTopMost");
                     SetWindowPos(Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 }
             }
@@ -441,8 +468,8 @@ namespace GamepadToHotas
 
                     using (var hintFont = new Font("Segoe UI", 8.5f, FontStyle.Bold))
                     using (var hintBrush = new SolidBrush(Color.FromArgb(245, 255, 215, 110)))
+                    using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
                     {
-                        var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
                         g.DrawString("DRAG TO MOVE  •  SCROLL TO RESIZE", hintFont, hintBrush,
                             new RectangleF(4, Height - 24, Width - 8, 20), sf);
                     }
@@ -453,6 +480,25 @@ namespace GamepadToHotas
 
                 DrawGimbal(g, leftBox, _leftX, _leftY, _leftTrail, op);
                 DrawGimbal(g, rightBox, _rightX, _rightY, _rightTrail, op);
+
+                // Zero-overhead during normal flight: only draws when bridge is paused, disconnected, or vJoy faulted
+                if (!string.IsNullOrEmpty(_statusBadge))
+                {
+                    using (var badgeBg = new SolidBrush(Color.FromArgb(210, 175, 35, 35)))
+                    using (var badgeBorder = new Pen(Color.FromArgb(235, 255, 195, 110), 1.2f))
+                    using (var badgeFont = new Font("Segoe UI", 8.5f, FontStyle.Bold))
+                    using (var badgeText = new SolidBrush(Color.White))
+                    using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                    {
+                        float pillW = Math.Min(Width - 12, 210f);
+                        float pillH = 20f;
+                        float pillX = (Width - pillW) * 0.5f;
+                        float pillY = 2f;
+                        g.FillRectangle(badgeBg, pillX, pillY, pillW, pillH);
+                        g.DrawRectangle(badgeBorder, pillX, pillY, pillW, pillH);
+                        g.DrawString(_statusBadge, badgeFont, badgeText, new RectangleF(pillX, pillY, pillW, pillH), sf);
+                    }
+                }
             }
 
             CommitLayeredBitmap(_surface);

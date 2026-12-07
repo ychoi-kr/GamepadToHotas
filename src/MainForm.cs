@@ -13,6 +13,7 @@ namespace GamepadToHotas
     {
         private const int WM_HOTKEY = 0x0312;
         private const int HOTKEY_OVERLAY_TOGGLE = 0x4754;
+        private const int HOTKEY_DIAG_DUMP = 0x4755;
         private const uint MOD_CONTROL = 0x0002;
         private const uint MOD_SHIFT = 0x0004;
 
@@ -25,18 +26,30 @@ namespace GamepadToHotas
         private readonly string _profilesDir;
         private readonly string _overlaySettingsPath;
         private List<ControllerProfile> _profiles = new List<ControllerProfile>();
-        private ControllerProfile _currentProfile;
+        private volatile ControllerProfile _currentProfile;
 
         private readonly XInputProvider _xinputProvider = new XInputProvider();
         private readonly WinMMInputProvider _winmmProvider = new WinMMInputProvider();
         private readonly VJoyOutput _vjoy = new VJoyOutput();
         private readonly MappingEngine _engine = new MappingEngine();
+        private readonly DiagnosticsMonitor _diag;
+        private readonly bool _ownsDiag;
 
         private volatile NormalizedControllerState _latestInput = new NormalizedControllerState();
         private volatile VJoyStateSnapshot _latestOutput = new VJoyStateSnapshot();
 
         private Thread _workerThread;
         private volatile bool _running = true;
+
+        // Cached vJoy UI status (refreshed at most 1 Hz so UI never competes with 250 Hz worker)
+        private long _lastVJoyUiPollTs = 0;
+        private volatile bool _vjoyUiRefreshNeeded = true;
+        private VjdStatus _uiVJoyStatus = VjdStatus.VJD_STAT_UNKN;
+        private int _uiVJoyButtons = 0;
+        private int _uiVJoyPovs = 0;
+        private bool _uiVJoyMeets = false;
+        private volatile string _diagToastMessage = null;
+        private long _diagToastUntilTs = 0;
 
         // Stick Overlay
         private OverlaySettings _overlaySettings;
@@ -48,11 +61,13 @@ namespace GamepadToHotas
         private bool _overlayComboWasDown = false;
         private bool _suppressOverlayUiEvents = false;
         private bool _hotkeyRegistered = false;
+        private bool _diagHotkeyRegistered = false;
 
         // UI Controls
         private ComboBox _cboProfiles;
         private Label _lblInputStatus;
         private Label _lblVJoyStatus;
+        private Button _btnSaveDiag;
         private Button _btnAutoConfigureVJoy;
         private Button _btnTogglePause;
         private ComboBox _cboOverlayMode;
@@ -171,7 +186,7 @@ namespace GamepadToHotas
         private readonly List<AxisUiRow> _axisRows = new List<AxisUiRow>();
         private readonly List<ButtonUiCell> _buttonCells = new List<ButtonUiCell>();
 
-        public MainForm()
+        public MainForm(DiagnosticsMonitor diag = null)
         {
             Text = "GamepadToHOTAS - Mode 2 Virtual HOTAS Bridge (vJoy)";
             Size = new Size(880, 764);
@@ -182,6 +197,13 @@ namespace GamepadToHotas
             Font = new Font("Segoe UI", 9.5f, FontStyle.Regular);
 
             string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+            _ownsDiag = (diag == null);
+            _diag = diag ?? new DiagnosticsMonitor(baseDir);
+            _engine.PauseChanged += (paused, source, details) =>
+            {
+                _diag.RecordPauseChanged(paused, source, details);
+            };
+
             _profilesDir = Path.Combine(baseDir, "profiles");
             if (!Directory.Exists(_profilesDir))
             {
@@ -195,6 +217,7 @@ namespace GamepadToHotas
             InitializeOverlay();
             LoadProfiles();
             StartWorkerThread();
+            _diag.StartWatchdog();
 
             _uiTimer = new System.Windows.Forms.Timer { Interval = 33 }; // ~30 FPS UI refresh
             _uiTimer.Tick += OnUiTimerTick;
@@ -212,14 +235,27 @@ namespace GamepadToHotas
             {
                 _hotkeyRegistered = RegisterHotKey(Handle, HOTKEY_OVERLAY_TOGGLE, MOD_CONTROL | MOD_SHIFT, (uint)Keys.O);
             }
+            if (!_diagHotkeyRegistered)
+            {
+                _diagHotkeyRegistered = RegisterHotKey(Handle, HOTKEY_DIAG_DUMP, MOD_CONTROL | MOD_SHIFT, (uint)Keys.D);
+            }
         }
 
         protected override void WndProc(ref Message m)
         {
-            if (m.Msg == WM_HOTKEY && m.WParam.ToInt32() == HOTKEY_OVERLAY_TOGGLE)
+            if (m.Msg == WM_HOTKEY)
             {
-                ToggleOverlayByHotkey();
-                return;
+                int id = m.WParam.ToInt32();
+                if (id == HOTKEY_OVERLAY_TOGGLE)
+                {
+                    ToggleOverlayByHotkey();
+                    return;
+                }
+                if (id == HOTKEY_DIAG_DUMP)
+                {
+                    TriggerManualDiagDump("hotkey_ctrl_shift_d");
+                    return;
+                }
             }
             base.WndProc(ref m);
         }
@@ -282,7 +318,7 @@ namespace GamepadToHotas
             _btnTogglePause = CreateStyledButton(" Bridge Active (Back+Start to Pause)", new Point(425, 46), new Size(388, 28), Color.FromArgb(42, 95, 68));
             _btnTogglePause.Click += (s, e) =>
             {
-                _engine.IsPaused = !_engine.IsPaused;
+                _engine.SetPaused(!_engine.IsPaused, "UIButton", null);
                 UpdateStatusIndicators();
             };
 
@@ -290,18 +326,25 @@ namespace GamepadToHotas
             {
                 Text = "vJoy Status: Checking...",
                 Location = new Point(14, 86),
-                Size = new Size(560, 24),
-                Font = new Font("Segoe UI", 9.5f, FontStyle.Regular),
+                Size = new Size(460, 24),
+                Font = new Font("Segoe UI", 9.2f, FontStyle.Regular),
                 ForeColor = Color.FromArgb(200, 210, 225)
             };
 
-            _btnAutoConfigureVJoy = CreateStyledButton("Auto-Configure vJoy #1 (16 Btn + POV + 8 Axes)", new Point(580, 82), new Size(233, 30), Color.FromArgb(180, 95, 35));
+            _btnSaveDiag = CreateStyledButton("Save Diag", new Point(480, 82), new Size(118, 30), Color.FromArgb(52, 60, 76));
+            _btnSaveDiag.Font = new Font("Segoe UI", 8.5f, FontStyle.Regular);
+            _btnSaveDiag.Click += (s, e) =>
+            {
+                TriggerManualDiagDump("ui_button");
+            };
+
+            _btnAutoConfigureVJoy = CreateStyledButton("Auto-Configure vJoy #1 (16 Btn + POV + 8 Axes)", new Point(604, 82), new Size(209, 30), Color.FromArgb(180, 95, 35));
             _btnAutoConfigureVJoy.Click += OnAutoConfigureVJoyClick;
 
             pnlHeader.Controls.AddRange(new Control[]
             {
                 lblProfileTitle, _cboProfiles, btnReload, btnOpenDir,
-                _lblInputStatus, _btnTogglePause, _lblVJoyStatus, _btnAutoConfigureVJoy
+                _lblInputStatus, _btnTogglePause, _lblVJoyStatus, _btnSaveDiag, _btnAutoConfigureVJoy
             });
 
             // 2. Liftoff-style Stick Overlay Bar
@@ -544,6 +587,10 @@ namespace GamepadToHotas
         private void InitializeOverlay()
         {
             _overlayForm = new StickOverlayForm(_overlaySettings);
+            _overlayForm.WindowOperationPerformed += (op) =>
+            {
+                _diag.SetOverlayState(_overlaySettings.mode, ComputeShouldShowOverlay(), op);
+            };
             _overlayForm.SettingsChanged += () =>
             {
                 SaveOverlaySettingsSafe();
@@ -553,6 +600,17 @@ namespace GamepadToHotas
                 }
             };
             SyncOverlayUiControls();
+        }
+
+        private void TriggerManualDiagDump(string reasonTag)
+        {
+            try { System.Media.SystemSounds.Asterisk.Play(); } catch { }
+            _diag.SaveManualDumpAsync(reasonTag, (path) =>
+            {
+                string fileName = !string.IsNullOrEmpty(path) ? Path.GetFileName(path) : "failed";
+                _diagToastMessage = string.Format("Diagnostic snapshot saved: diagnostics\\{0}  (Ctrl+Shift+D anytime)", fileName);
+                _diagToastUntilTs = Stopwatch.GetTimestamp() + (Stopwatch.Frequency * 4L);
+            });
         }
 
         private void SyncOverlayUiControls()
@@ -749,10 +807,16 @@ namespace GamepadToHotas
         private void SelectProfile(ControllerProfile profile)
         {
             _currentProfile = profile;
+            _diag.SetProfileId(profile != null ? profile.profileId : "");
             if (profile != null && profile.vjoyTarget != null)
             {
-                _vjoy.Acquire(profile.vjoyTarget.deviceId);
+                bool acquired = _vjoy.Acquire(profile.vjoyTarget.deviceId);
+                _diag.RecordVJoyEvent(
+                    string.Format("SelectProfile Acquire(#{0}) => {1} (status={2}, mode={3})",
+                        profile.vjoyTarget.deviceId, acquired, _vjoy.LastKnownStatus, _vjoy.ApplyModeName),
+                    false, (int)_vjoy.LastKnownStatus, _vjoy.ApplyModeName);
             }
+            _vjoyUiRefreshNeeded = true;
             RebuildProfileUi();
             UpdateStatusIndicators();
         }
@@ -914,6 +978,8 @@ namespace GamepadToHotas
             if (_currentProfile == null || _currentProfile.vjoyTarget == null) return;
             string msg;
             bool ok = _vjoy.ConfigureDeviceForProfile(_currentProfile.vjoyTarget, out msg);
+            _diag.RecordVJoyEvent("AutoConfigure => " + ok + " (" + msg + ")", false, (int)_vjoy.LastKnownStatus, _vjoy.ApplyModeName);
+            _vjoyUiRefreshNeeded = true;
             UpdateStatusIndicators();
             MessageBox.Show(msg, ok ? "vJoy Configured Successfully" : "vJoy Configuration Notice",
                 MessageBoxButtons.OK, ok ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
@@ -940,15 +1006,25 @@ namespace GamepadToHotas
         {
             while (_running)
             {
-                var ov = _overlaySettings;
-                if (ov != null && string.Equals(ov.mode, OverlayMode.AutoHelicopterHud, StringComparison.OrdinalIgnoreCase))
+                try
                 {
-                    _hudDetector.PollOnce();
-                    Thread.Sleep(250);
+                    var ov = _overlaySettings;
+                    if (ov != null && string.Equals(ov.mode, OverlayMode.AutoHelicopterHud, StringComparison.OrdinalIgnoreCase))
+                    {
+                        bool det = _hudDetector.PollOnce();
+                        _diag.SetHudDetected(det);
+                        Thread.Sleep(250);
+                    }
+                    else
+                    {
+                        _hudDetector.ResetState();
+                        _diag.SetHudDetected(false);
+                        Thread.Sleep(400);
+                    }
                 }
-                else
+                catch (Exception ex)
                 {
-                    _hudDetector.ResetState();
+                    _diag.RecordException("HudDetectionLoop", ex, false);
                     Thread.Sleep(400);
                 }
             }
@@ -956,61 +1032,115 @@ namespace GamepadToHotas
 
         private void WorkerLoop()
         {
-            DateTime lastAcquireAttemptUtc = DateTime.MinValue;
+            long lastAcquireAttemptTs = 0;
+            double ticksToMs = 1000.0 / Stopwatch.Frequency;
 
             while (_running)
             {
-                var profile = _currentProfile;
+                long tickStart = Stopwatch.GetTimestamp();
                 int sleepMs = 4;
 
-                if (profile != null)
+                try
                 {
-                    if (_vjoy.AcquiredDeviceId == 0 && profile.vjoyTarget != null)
+                    var profile = _currentProfile;
+
+                    if (profile != null)
                     {
-                        DateTime now = DateTime.UtcNow;
-                        if ((now - lastAcquireAttemptUtc).TotalSeconds >= 1.0)
+                        if (_vjoy.AcquiredDeviceId == 0 && profile.vjoyTarget != null)
                         {
-                            lastAcquireAttemptUtc = now;
-                            _vjoy.Acquire(profile.vjoyTarget.deviceId);
+                            if (lastAcquireAttemptTs == 0 || ((tickStart - lastAcquireAttemptTs) * ticksToMs) >= 1000.0)
+                            {
+                                lastAcquireAttemptTs = tickStart;
+                                bool acqOk = _vjoy.Acquire(profile.vjoyTarget.deviceId);
+                                _vjoyUiRefreshNeeded = true;
+                                _diag.RecordVJoyEvent(
+                                    string.Format("Worker Acquire(#{0}) => {1} (status={2})",
+                                        profile.vjoyTarget.deviceId, acqOk, _vjoy.LastKnownStatus),
+                                    acqOk, (int)_vjoy.LastKnownStatus, _vjoy.ApplyModeName);
+                            }
                         }
-                    }
 
-                    int hz = (profile.input != null && profile.input.pollingRateHz >= 30 && profile.input.pollingRateHz <= 1000)
-                        ? profile.input.pollingRateHz
-                        : 250;
-                    sleepMs = Math.Max(1, 1000 / hz);
+                        int hz = (profile.input != null && profile.input.pollingRateHz >= 30 && profile.input.pollingRateHz <= 1000)
+                            ? profile.input.pollingRateHz
+                            : 250;
+                        sleepMs = Math.Max(1, 1000 / hz);
 
-                    int ctrlIdx = (profile.input != null) ? profile.input.controllerIndex : 0;
-                    string backend = (profile.input != null && !string.IsNullOrEmpty(profile.input.backend))
-                        ? profile.input.backend
-                        : "XInput";
+                        int ctrlIdx = (profile.input != null) ? profile.input.controllerIndex : 0;
+                        string backend = (profile.input != null && !string.IsNullOrEmpty(profile.input.backend))
+                            ? profile.input.backend
+                            : "XInput";
 
-                    NormalizedControllerState inputState;
-                    if (string.Equals(backend, "WinMM", StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(backend, "DirectInput", StringComparison.OrdinalIgnoreCase))
-                    {
-                        inputState = _winmmProvider.Poll(ctrlIdx);
+                        NormalizedControllerState inputState;
+                        if (string.Equals(backend, "WinMM", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(backend, "DirectInput", StringComparison.OrdinalIgnoreCase))
+                        {
+                            inputState = _winmmProvider.Poll(ctrlIdx);
+                        }
+                        else
+                        {
+                            inputState = _xinputProvider.Poll(ctrlIdx);
+                        }
+
+                        var outState = _engine.Evaluate(inputState, profile);
+                        bool vjoyOk = _vjoy.ApplyState(outState);
+
+                        // Self-healing: if vJoy rejected the write (e.g. handle lost / PnP reset),
+                        // immediately re-acquire (throttled to 250ms) and retry on the same tick.
+                        if (!vjoyOk && profile.vjoyTarget != null)
+                        {
+                            long nowTs = Stopwatch.GetTimestamp();
+                            if (lastAcquireAttemptTs == 0 || ((nowTs - lastAcquireAttemptTs) * ticksToMs) >= 250.0)
+                            {
+                                lastAcquireAttemptTs = nowTs;
+                                VjdStatus statusBefore = _vjoy.LastKnownStatus;
+                                bool reacquired = _vjoy.ForceReacquire(profile.vjoyTarget.deviceId);
+                                _vjoyUiRefreshNeeded = true;
+                                _diag.RecordVJoyEvent(
+                                    string.Format("Self-heal ForceReacquire(#{0}) => {1} (before={2}, after={3}, mode={4})",
+                                        profile.vjoyTarget.deviceId, reacquired, statusBefore, _vjoy.LastKnownStatus, _vjoy.ApplyModeName),
+                                    true, (int)_vjoy.LastKnownStatus, _vjoy.ApplyModeName);
+
+                                if (reacquired)
+                                {
+                                    vjoyOk = _vjoy.ApplyState(outState);
+                                }
+                            }
+                        }
+
+                        // Check optional ManualToggle gamepad combo (default: Back + RightThumb / R3)
+                        CheckOverlayToggleCombo(inputState);
+
+                        _latestInput = inputState;
+                        _latestOutput = outState;
+
+                        long tickEnd = Stopwatch.GetTimestamp();
+                        _diag.RecordWorkerTick(
+                            tickStart,
+                            tickEnd,
+                            inputState.IsConnected,
+                            inputState.RawErrorCode,
+                            inputState.ActiveSlotIndex,
+                            inputState.PacketNumber,
+                            inputState.GetAxis("LeftThumbX"),
+                            inputState.GetAxis("LeftThumbY"),
+                            inputState.GetAxis("RightThumbX"),
+                            inputState.GetAxis("RightThumbY"),
+                            vjoyOk,
+                            _vjoy.AcquiredDeviceId,
+                            (int)_vjoy.LastKnownStatus,
+                            _vjoy.ApplyModeName,
+                            _engine.IsPaused);
                     }
                     else
                     {
-                        inputState = _xinputProvider.Poll(ctrlIdx);
-                        // Automatic fallback to WinMM if XInput is not found (e.g. GameSir T3 Lite in DInput mode)
-                        if (!inputState.IsConnected)
-                        {
-                            var dinputTry = _winmmProvider.Poll(ctrlIdx);
-                            // Make sure we don't accidentally poll vJoy itself if vJoy is JoyID 0 in WinMM:
-                            // We only fallback to WinMM if explicitly set or if needed.
-                        }
+                        long tickEnd = Stopwatch.GetTimestamp();
+                        _diag.RecordWorkerTick(tickStart, tickEnd, false, 0, -1, 0, 0, 0, 0, 0, true, _vjoy.AcquiredDeviceId, (int)_vjoy.LastKnownStatus, _vjoy.ApplyModeName, _engine.IsPaused);
                     }
-
-                    var outState = _engine.Evaluate(inputState, profile);
-                    _vjoy.ApplyState(outState);
-
-                    // Check optional ManualToggle gamepad combo (default: Back + RightThumb / R3)
-                    CheckOverlayToggleCombo(inputState);
-
-                    _latestInput = inputState;
-                    _latestOutput = outState;
+                }
+                catch (Exception ex)
+                {
+                    _diag.RecordException("WorkerLoop", ex, true);
+                    sleepMs = 50;
                 }
 
                 Thread.Sleep(sleepMs);
@@ -1053,9 +1183,25 @@ namespace GamepadToHotas
 
             bool shouldShow = ComputeShouldShowOverlay();
             _overlayForm.SetOverlayVisible(shouldShow);
+            _diag.SetOverlayState(_overlaySettings != null ? _overlaySettings.mode : "", shouldShow, null);
             if (!shouldShow) return;
 
             var inp = _latestInput;
+            string badge = null;
+            if (_engine.IsPaused)
+            {
+                badge = "BRIDGE PAUSED (Back+Start)";
+            }
+            else if (inp == null || !inp.IsConnected)
+            {
+                badge = "GAMEPAD DISCONNECTED";
+            }
+            else if (_vjoy.ConsecutiveApplyFailures >= 5)
+            {
+                badge = "vJoy FAULT - RECOVERING";
+            }
+            _overlayForm.SetStatusBadge(badge);
+
             double lx = 0.0;
             double ly = 0.0;
             double rx = 0.0;
@@ -1140,9 +1286,15 @@ namespace GamepadToHotas
                 _lblPulseBanner.BackColor = Color.FromArgb(165, 85, 25);
                 _lblPulseBanner.ForeColor = Color.White;
             }
+            else if (!string.IsNullOrEmpty(_diagToastMessage) && Stopwatch.GetTimestamp() < _diagToastUntilTs)
+            {
+                _lblPulseBanner.Text = _diagToastMessage;
+                _lblPulseBanner.BackColor = Color.FromArgb(35, 92, 66);
+                _lblPulseBanner.ForeColor = Color.White;
+            }
             else
             {
-                _lblPulseBanner.Text = "💡 Tip: Click [Bind -] (Left/Down) or [Bind +] (Right/Up) below, then click the slot in Wardogs. (Click this banner anytime to stop pulsing)";
+                _lblPulseBanner.Text = "💡 Tip: Click [Bind -] / [Bind +] to bind in Wardogs. Press Ctrl+Shift+D anytime after an issue to save a diagnostic snapshot.";
                 _lblPulseBanner.BackColor = Color.FromArgb(40, 48, 66);
                 _lblPulseBanner.ForeColor = Color.FromArgb(215, 228, 250);
             }
@@ -1175,16 +1327,31 @@ namespace GamepadToHotas
 
             UpdateOverlayStatusButton();
 
-            if (_currentProfile != null && _currentProfile.vjoyTarget != null)
+            if (_btnSaveDiag != null)
             {
-                uint devId = _currentProfile.vjoyTarget.deviceId;
-                VjdStatus st = _vjoy.GetDeviceStatus(devId);
-                int btns = _vjoy.GetButtonCount(devId);
-                int povs = _vjoy.GetContPovCount(devId);
-                bool meets = _vjoy.MeetsProfileRequirements(_currentProfile.vjoyTarget);
+                int anomalies = _diag.SessionAnomalyCount;
+                string diagText = (anomalies > 0) ? string.Format("Save Diag ({0}!)", anomalies) : "Save Diag";
+                Color diagColor = (anomalies > 0) ? Color.FromArgb(175, 95, 35) : Color.FromArgb(52, 60, 76);
+                if (_btnSaveDiag.Text != diagText) _btnSaveDiag.Text = diagText;
+                if (_btnSaveDiag.BackColor != diagColor) _btnSaveDiag.BackColor = diagColor;
+            }
 
-                _lblVJoyStatus.Text = string.Format("vJoy #{0}: {1} ({2} Buttons, {3} Continuous POV)", devId, st, btns, povs);
-                if (meets && (st == VjdStatus.VJD_STAT_OWN || st == VjdStatus.VJD_STAT_FREE))
+            var prof = _currentProfile;
+            if (prof != null && prof.vjoyTarget != null)
+            {
+                long nowTs = Stopwatch.GetTimestamp();
+                double elapsedMs = (_lastVJoyUiPollTs > 0) ? ((nowTs - _lastVJoyUiPollTs) * 1000.0 / Stopwatch.Frequency) : 9999.0;
+                if (_vjoyUiRefreshNeeded || elapsedMs >= 1000.0)
+                {
+                    _vjoyUiRefreshNeeded = false;
+                    _lastVJoyUiPollTs = nowTs;
+                    _vjoy.QueryStatusSummary(prof.vjoyTarget, out _uiVJoyStatus, out _uiVJoyButtons, out _uiVJoyPovs, out _uiVJoyMeets);
+                }
+
+                uint devId = prof.vjoyTarget.deviceId;
+                _lblVJoyStatus.Text = string.Format("vJoy #{0}: {1} ({2} Btn, {3} POV) [{4}]",
+                    devId, _uiVJoyStatus, _uiVJoyButtons, _uiVJoyPovs, _vjoy.ApplyModeName);
+                if (_uiVJoyMeets && (_uiVJoyStatus == VjdStatus.VJD_STAT_OWN || _uiVJoyStatus == VjdStatus.VJD_STAT_FREE))
                 {
                     _lblVJoyStatus.ForeColor = Color.FromArgb(95, 225, 140);
                     _btnAutoConfigureVJoy.BackColor = Color.FromArgb(55, 62, 78);
@@ -1194,7 +1361,7 @@ namespace GamepadToHotas
                 {
                     _lblVJoyStatus.ForeColor = Color.FromArgb(255, 185, 75);
                     _btnAutoConfigureVJoy.BackColor = Color.FromArgb(195, 95, 30);
-                    _btnAutoConfigureVJoy.Text = string.Format("⚡ Upgrade vJoy #1 to {0} Btn + POV", _currentProfile.vjoyTarget.requiredButtons);
+                    _btnAutoConfigureVJoy.Text = string.Format("⚡ Upgrade vJoy #1 ({0} Btn)", prof.vjoyTarget.requiredButtons);
                 }
             }
         }
@@ -1209,6 +1376,11 @@ namespace GamepadToHotas
                 try { UnregisterHotKey(Handle, HOTKEY_OVERLAY_TOGGLE); } catch { }
                 _hotkeyRegistered = false;
             }
+            if (_diagHotkeyRegistered && IsHandleCreated)
+            {
+                try { UnregisterHotKey(Handle, HOTKEY_DIAG_DUMP); } catch { }
+                _diagHotkeyRegistered = false;
+            }
             if (_overlayForm != null && !_overlayForm.IsDisposed)
             {
                 try { _overlayForm.Close(); _overlayForm.Dispose(); } catch { }
@@ -1221,6 +1393,10 @@ namespace GamepadToHotas
             if (_hudThread != null && _hudThread.IsAlive)
             {
                 try { _hudThread.Join(350); } catch { }
+            }
+            if (_ownsDiag && _diag != null)
+            {
+                _diag.Dispose();
             }
             _hudDetector.Dispose();
             _vjoy.Dispose();

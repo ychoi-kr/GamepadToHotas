@@ -6,6 +6,7 @@
 *.obj
 selftest_result.txt
 overlay_settings.json
+diagnostics/
 
 # OS / Editor files
 .vs/

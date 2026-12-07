@@ -13,11 +13,15 @@ namespace GamepadToHotas
     {
         public bool IsConnected { get; set; }
         public string BackendName { get; set; }
+        public uint PacketNumber { get; set; }
+        public uint RawErrorCode { get; set; }
+        public int ActiveSlotIndex { get; set; }
         public Dictionary<string, double> Axes { get; private set; }
         public HashSet<string> PressedButtons { get; private set; }
 
         public NormalizedControllerState()
         {
+            ActiveSlotIndex = -1;
             Axes = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
             PressedButtons = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         }
@@ -72,16 +76,28 @@ namespace GamepadToHotas
         [DllImport("xinput9_1_0.dll", EntryPoint = "XInputGetState")]
         private static extern uint XInputGetState910(uint dwUserIndex, out XINPUT_STATE pState);
 
+        private static bool _useXInput14 = true;
+        private int _lastActiveSlot = 0;
+        private long _lastFallbackScanTicks = 0;
+
         private static uint SafeXInputGetState(uint index, out XINPUT_STATE state)
         {
-            try
+            if (_useXInput14)
             {
-                return XInputGetState14(index, out state);
+                try
+                {
+                    return XInputGetState14(index, out state);
+                }
+                catch (DllNotFoundException)
+                {
+                    _useXInput14 = false;
+                }
+                catch
+                {
+                    _useXInput14 = false;
+                }
             }
-            catch
-            {
-                return XInputGetState910(index, out state);
-            }
+            return XInputGetState910(index, out state);
         }
 
         public NormalizedControllerState Poll(int controllerIndex)
@@ -89,30 +105,50 @@ namespace GamepadToHotas
             var result = new NormalizedControllerState { BackendName = "XInput" };
             XINPUT_STATE state;
 
-            // If requested index is disconnected, also check index 0..3 as auto-fallback if index == 0
-            uint res = SafeXInputGetState((uint)controllerIndex, out state);
-            int activeIdx = controllerIndex;
+            int primaryIdx = (controllerIndex == 0 && _lastActiveSlot >= 0 && _lastActiveSlot < 4)
+                ? _lastActiveSlot
+                : controllerIndex;
+
+            uint res = SafeXInputGetState((uint)primaryIdx, out state);
+            int activeIdx = primaryIdx;
 
             if (res != 0 && controllerIndex == 0)
             {
-                for (int i = 1; i < 4; i++)
+                // Throttle scanning disconnected fallback slots 0..3 to every 250ms to avoid HID re-enumeration hitches
+                long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+                double elapsedMs = (_lastFallbackScanTicks > 0)
+                    ? ((nowTicks - _lastFallbackScanTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency)
+                    : 999.0;
+
+                if (elapsedMs >= 250.0)
                 {
-                    if (SafeXInputGetState((uint)i, out state) == 0)
+                    _lastFallbackScanTicks = nowTicks;
+                    for (int i = 0; i < 4; i++)
                     {
-                        res = 0;
-                        activeIdx = i;
-                        break;
+                        if (i == primaryIdx) continue;
+                        if (SafeXInputGetState((uint)i, out state) == 0)
+                        {
+                            res = 0;
+                            activeIdx = i;
+                            break;
+                        }
                     }
                 }
             }
 
+            result.RawErrorCode = res;
+
             if (res != 0)
             {
                 result.IsConnected = false;
+                result.ActiveSlotIndex = -1;
                 return result;
             }
 
+            _lastActiveSlot = activeIdx;
             result.IsConnected = true;
+            result.ActiveSlotIndex = activeIdx;
+            result.PacketNumber = state.dwPacketNumber;
             result.BackendName = "XInput #" + activeIdx;
 
             var gp = state.Gamepad;
@@ -199,13 +235,16 @@ namespace GamepadToHotas
             info.dwFlags = JOY_RETURNALL;
 
             uint res = joyGetPosEx((uint)controllerIndex, ref info);
+            result.RawErrorCode = res;
             if (res != 0)
             {
                 result.IsConnected = false;
+                result.ActiveSlotIndex = -1;
                 return result;
             }
 
             result.IsConnected = true;
+            result.ActiveSlotIndex = controllerIndex;
             result.BackendName = "WinMM #" + controllerIndex;
 
             double ax0 = NormalizeUInt16(info.dwXpos);

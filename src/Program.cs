@@ -21,7 +21,21 @@ namespace GamepadToHotas
 
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new MainForm());
+            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+
+            using (var diag = new DiagnosticsMonitor(AppDomain.CurrentDomain.BaseDirectory))
+            {
+                Application.ThreadException += (sender, e) =>
+                {
+                    diag.RecordException("UIThread", e.Exception, true);
+                };
+                AppDomain.CurrentDomain.UnhandledException += (sender, e) =>
+                {
+                    diag.RecordException("AppDomain", e.ExceptionObject as Exception, true);
+                };
+
+                Application.Run(new MainForm(diag));
+            }
             return 0;
         }
 
@@ -87,13 +101,20 @@ namespace GamepadToHotas
                 Console.WriteLine("Down Btn14/Btn15: " + snapDown.Buttons[13] + "/" + snapDown.Buttons[14]);
                 Console.WriteLine("Evaluated X (Roll): " + snapUp.Axes["X"]);
 
+                bool vjoyEnabled = false;
+                VjdStatus vjoyStatus = VjdStatus.VJD_STAT_UNKN;
+                bool vjoyApplyOk = false;
+                string vjoyMode = "None";
                 using (var vjoy = new VJoyOutput())
                 {
-                    Console.WriteLine("vJoy Driver Enabled: " + vjoy.IsDriverEnabled());
-                    Console.WriteLine("vJoy #1 Status: " + vjoy.GetDeviceStatus(1));
-                    if (vjoy.IsDriverEnabled())
+                    vjoyEnabled = vjoy.IsDriverEnabled();
+                    vjoyStatus = vjoy.GetDeviceStatus(1);
+                    Console.WriteLine("vJoy Driver Enabled: " + vjoyEnabled);
+                    Console.WriteLine("vJoy #1 Status: " + vjoyStatus);
+                    if (vjoyEnabled && vjoy.Acquire(1))
                     {
-                        vjoy.Acquire(1);
+                        vjoyApplyOk = vjoy.ApplyState(snapUp);
+                        vjoyMode = vjoy.ApplyModeName;
                     }
                 }
 
@@ -114,10 +135,28 @@ namespace GamepadToHotas
                     hudNegOk = (!det.AnalyzeFullFrame(blackBmp) && !det.AnalyzeFullFrame(whiteBmp));
                 }
 
+                // 5. Verify DiagnosticsMonitor ring buffer and >= 500ms stall detection (in-memory, no file spam)
+                bool diagOk = false;
+                using (var diag = new DiagnosticsMonitor(baseDir))
+                {
+                    diag.AutoDumpEnabled = false;
+                    long freq = System.Diagnostics.Stopwatch.Frequency;
+                    long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                    long t1 = t0 + (long)(freq * 0.004);
+                    long t2 = t1 + (long)(freq * 0.600); // Simulated 600ms worker stall
+                    diag.SetProfileId(profile.profileId);
+                    diag.RecordWorkerTick(t0, t1, true, 0, 0, 101, 0.1, 0.2, 0.3, 0.4, true, 1, 0, "UpdateVJD", false);
+                    diag.RecordWorkerTick(t1, t2, true, 0, 0, 102, 0.1, 0.2, 0.3, 0.4, true, 1, 0, "UpdateVJD", false);
+                    string reportText = diag.BuildReportText("self_test", "simulated stall check");
+                    diagOk = (diag.SessionAnomalyCount >= 1 &&
+                              reportText.IndexOf("WorkerLoop stall detected", StringComparison.Ordinal) >= 0 &&
+                              reportText.IndexOf("[Recent 10Hz Telemetry", StringComparison.Ordinal) >= 0);
+                }
+
                 string reportPath = System.IO.Path.Combine(baseDir, "selftest_result.txt");
                 System.IO.File.WriteAllText(reportPath, string.Format(
-                    "OK | Profile={0} | Z={1} | X={2} | Idle14_15={3}_{4} | Up15={5} | Down14={6} | Btn1={7} | POV1={8} | OverlayClamp={9} | HudNeg={10}",
-                    profile.profileId, snapUp.Axes["Z"], snapUp.Axes["X"], idleBtn14, idleBtn15, snapUp.Buttons[14], snapDown.Buttons[13], snapUp.Buttons[0], snapUp.ContPovs[0], ovClampOk, hudNegOk));
+                    "OK | Profile={0} | Z={1} | X={2} | Idle14_15={3}_{4} | Up15={5} | Down14={6} | Btn1={7} | POV1={8} | VJoy={9}/{10}/{11}({12}) | OverlayClamp={13} | HudNeg={14} | DiagOk={15}",
+                    profile.profileId, snapUp.Axes["Z"], snapUp.Axes["X"], idleBtn14, idleBtn15, snapUp.Buttons[14], snapDown.Buttons[13], snapUp.Buttons[0], snapUp.ContPovs[0], vjoyEnabled, vjoyStatus, vjoyApplyOk, vjoyMode, ovClampOk, hudNegOk, diagOk));
                 return 0;
             }
             catch (Exception ex)
