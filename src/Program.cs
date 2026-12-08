@@ -149,14 +149,15 @@ namespace GamepadToHotas
                     diag.RecordWorkerTick(t1, t2, true, 0, 0, 102, 0.1, 0.2, 0.3, 0.4, true, 1, 0, "UpdateVJD", false);
                     string reportText = diag.BuildReportText("self_test", "simulated stall check");
                     diagOk = (diag.SessionAnomalyCount >= 1 &&
+                              reportText.IndexOf(AppVersion.Current, StringComparison.Ordinal) >= 0 &&
                               reportText.IndexOf("WorkerLoop stall detected", StringComparison.Ordinal) >= 0 &&
                               reportText.IndexOf("[Recent 10Hz Telemetry", StringComparison.Ordinal) >= 0);
                 }
 
                 string reportPath = System.IO.Path.Combine(baseDir, "selftest_result.txt");
                 System.IO.File.WriteAllText(reportPath, string.Format(
-                    "OK | Profile={0} | Z={1} | X={2} | Idle14_15={3}_{4} | Up15={5} | Down14={6} | Btn1={7} | POV1={8} | VJoy={9}/{10}/{11}({12}) | OverlayClamp={13} | HudNeg={14} | DiagOk={15}",
-                    profile.profileId, snapUp.Axes["Z"], snapUp.Axes["X"], idleBtn14, idleBtn15, snapUp.Buttons[14], snapDown.Buttons[13], snapUp.Buttons[0], snapUp.ContPovs[0], vjoyEnabled, vjoyStatus, vjoyApplyOk, vjoyMode, ovClampOk, hudNegOk, diagOk));
+                    "OK | Version={0} | Profile={1} | Z={2} | X={3} | Idle14_15={4}_{5} | Up15={6} | Down14={7} | Btn1={8} | POV1={9} | VJoy={10}/{11}/{12}({13}) | OverlayClamp={14} | HudNeg={15} | DiagOk={16}",
+                    AppVersion.Current, profile.profileId, snapUp.Axes["Z"], snapUp.Axes["X"], idleBtn14, idleBtn15, snapUp.Buttons[14], snapDown.Buttons[13], snapUp.Buttons[0], snapUp.ContPovs[0], vjoyEnabled, vjoyStatus, vjoyApplyOk, vjoyMode, ovClampOk, hudNegOk, diagOk));
                 return 0;
             }
             catch (Exception ex)

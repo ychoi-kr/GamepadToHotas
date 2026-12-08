@@ -23,6 +23,12 @@ namespace GamepadToHotas
         [DllImport("user32.dll")]
         private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
 
+        [DllImport("winmm.dll")]
+        private static extern uint timeBeginPeriod(uint uPeriod);
+
+        [DllImport("winmm.dll")]
+        private static extern uint timeEndPeriod(uint uPeriod);
+
         private readonly string _profilesDir;
         private readonly string _overlaySettingsPath;
         private List<ControllerProfile> _profiles = new List<ControllerProfile>();
@@ -188,7 +194,7 @@ namespace GamepadToHotas
 
         public MainForm(DiagnosticsMonitor diag = null)
         {
-            Text = "GamepadToHOTAS - Mode 2 Virtual HOTAS Bridge (vJoy)";
+            Text = "GamepadToHOTAS " + AppVersion.Current + " - Mode 2 Virtual HOTAS Bridge (vJoy)";
             Size = new Size(880, 764);
             MinimumSize = new Size(860, 704);
             StartPosition = FormStartPosition.CenterScreen;
@@ -1034,116 +1040,131 @@ namespace GamepadToHotas
         {
             long lastAcquireAttemptTs = 0;
             double ticksToMs = 1000.0 / Stopwatch.Frequency;
+            bool timerPeriodSet = false;
 
-            while (_running)
+            try
             {
-                long tickStart = Stopwatch.GetTimestamp();
-                int sleepMs = 4;
+                // Request 1ms Windows timer resolution so Thread.Sleep(4) actually achieves 250 Hz
+                // instead of rounding up to the default 15.625ms (~64 Hz) system timer tick.
+                try { timerPeriodSet = (timeBeginPeriod(1) == 0); } catch { }
 
-                try
+                while (_running)
                 {
-                    var profile = _currentProfile;
+                    long tickStart = Stopwatch.GetTimestamp();
+                    int sleepMs = 4;
 
-                    if (profile != null)
+                    try
                     {
-                        if (_vjoy.AcquiredDeviceId == 0 && profile.vjoyTarget != null)
+                        var profile = _currentProfile;
+
+                        if (profile != null)
                         {
-                            if (lastAcquireAttemptTs == 0 || ((tickStart - lastAcquireAttemptTs) * ticksToMs) >= 1000.0)
+                            if (_vjoy.AcquiredDeviceId == 0 && profile.vjoyTarget != null)
                             {
-                                lastAcquireAttemptTs = tickStart;
-                                bool acqOk = _vjoy.Acquire(profile.vjoyTarget.deviceId);
-                                _vjoyUiRefreshNeeded = true;
-                                _diag.RecordVJoyEvent(
-                                    string.Format("Worker Acquire(#{0}) => {1} (status={2})",
-                                        profile.vjoyTarget.deviceId, acqOk, _vjoy.LastKnownStatus),
-                                    acqOk, (int)_vjoy.LastKnownStatus, _vjoy.ApplyModeName);
+                                if (lastAcquireAttemptTs == 0 || ((tickStart - lastAcquireAttemptTs) * ticksToMs) >= 1000.0)
+                                {
+                                    lastAcquireAttemptTs = tickStart;
+                                    bool acqOk = _vjoy.Acquire(profile.vjoyTarget.deviceId);
+                                    _vjoyUiRefreshNeeded = true;
+                                    _diag.RecordVJoyEvent(
+                                        string.Format("Worker Acquire(#{0}) => {1} (status={2})",
+                                            profile.vjoyTarget.deviceId, acqOk, _vjoy.LastKnownStatus),
+                                        acqOk, (int)_vjoy.LastKnownStatus, _vjoy.ApplyModeName);
+                                }
                             }
-                        }
 
-                        int hz = (profile.input != null && profile.input.pollingRateHz >= 30 && profile.input.pollingRateHz <= 1000)
-                            ? profile.input.pollingRateHz
-                            : 250;
-                        sleepMs = Math.Max(1, 1000 / hz);
+                            int hz = (profile.input != null && profile.input.pollingRateHz >= 30 && profile.input.pollingRateHz <= 1000)
+                                ? profile.input.pollingRateHz
+                                : 250;
+                            sleepMs = Math.Max(1, 1000 / hz);
 
-                        int ctrlIdx = (profile.input != null) ? profile.input.controllerIndex : 0;
-                        string backend = (profile.input != null && !string.IsNullOrEmpty(profile.input.backend))
-                            ? profile.input.backend
-                            : "XInput";
+                            int ctrlIdx = (profile.input != null) ? profile.input.controllerIndex : 0;
+                            string backend = (profile.input != null && !string.IsNullOrEmpty(profile.input.backend))
+                                ? profile.input.backend
+                                : "XInput";
 
-                        NormalizedControllerState inputState;
-                        if (string.Equals(backend, "WinMM", StringComparison.OrdinalIgnoreCase) ||
-                            string.Equals(backend, "DirectInput", StringComparison.OrdinalIgnoreCase))
-                        {
-                            inputState = _winmmProvider.Poll(ctrlIdx);
+                            NormalizedControllerState inputState;
+                            if (string.Equals(backend, "WinMM", StringComparison.OrdinalIgnoreCase) ||
+                                string.Equals(backend, "DirectInput", StringComparison.OrdinalIgnoreCase))
+                            {
+                                inputState = _winmmProvider.Poll(ctrlIdx);
+                            }
+                            else
+                            {
+                                inputState = _xinputProvider.Poll(ctrlIdx);
+                            }
+
+                            var outState = _engine.Evaluate(inputState, profile);
+                            bool vjoyOk = _vjoy.ApplyState(outState);
+
+                            // Self-healing: if vJoy rejected the write (e.g. handle lost / PnP reset),
+                            // immediately re-acquire (throttled to 250ms) and retry on the same tick.
+                            if (!vjoyOk && profile.vjoyTarget != null)
+                            {
+                                long nowTs = Stopwatch.GetTimestamp();
+                                if (lastAcquireAttemptTs == 0 || ((nowTs - lastAcquireAttemptTs) * ticksToMs) >= 250.0)
+                                {
+                                    lastAcquireAttemptTs = nowTs;
+                                    VjdStatus statusBefore = _vjoy.LastKnownStatus;
+                                    bool reacquired = _vjoy.ForceReacquire(profile.vjoyTarget.deviceId);
+                                    _vjoyUiRefreshNeeded = true;
+                                    _diag.RecordVJoyEvent(
+                                        string.Format("Self-heal ForceReacquire(#{0}) => {1} (before={2}, after={3}, mode={4})",
+                                            profile.vjoyTarget.deviceId, reacquired, statusBefore, _vjoy.LastKnownStatus, _vjoy.ApplyModeName),
+                                        true, (int)_vjoy.LastKnownStatus, _vjoy.ApplyModeName);
+
+                                    if (reacquired)
+                                    {
+                                        vjoyOk = _vjoy.ApplyState(outState);
+                                    }
+                                }
+                            }
+
+                            // Check optional ManualToggle gamepad combo (default: Back + RightThumb / R3)
+                            CheckOverlayToggleCombo(inputState);
+
+                            _latestInput = inputState;
+                            _latestOutput = outState;
+
+                            long tickEnd = Stopwatch.GetTimestamp();
+                            _diag.RecordWorkerTick(
+                                tickStart,
+                                tickEnd,
+                                inputState.IsConnected,
+                                inputState.RawErrorCode,
+                                inputState.ActiveSlotIndex,
+                                inputState.PacketNumber,
+                                inputState.GetAxis("LeftThumbX"),
+                                inputState.GetAxis("LeftThumbY"),
+                                inputState.GetAxis("RightThumbX"),
+                                inputState.GetAxis("RightThumbY"),
+                                vjoyOk,
+                                _vjoy.AcquiredDeviceId,
+                                (int)_vjoy.LastKnownStatus,
+                                _vjoy.ApplyModeName,
+                                _engine.IsPaused);
                         }
                         else
                         {
-                            inputState = _xinputProvider.Poll(ctrlIdx);
+                            long tickEnd = Stopwatch.GetTimestamp();
+                            _diag.RecordWorkerTick(tickStart, tickEnd, false, 0, -1, 0, 0, 0, 0, 0, true, _vjoy.AcquiredDeviceId, (int)_vjoy.LastKnownStatus, _vjoy.ApplyModeName, _engine.IsPaused);
                         }
-
-                        var outState = _engine.Evaluate(inputState, profile);
-                        bool vjoyOk = _vjoy.ApplyState(outState);
-
-                        // Self-healing: if vJoy rejected the write (e.g. handle lost / PnP reset),
-                        // immediately re-acquire (throttled to 250ms) and retry on the same tick.
-                        if (!vjoyOk && profile.vjoyTarget != null)
-                        {
-                            long nowTs = Stopwatch.GetTimestamp();
-                            if (lastAcquireAttemptTs == 0 || ((nowTs - lastAcquireAttemptTs) * ticksToMs) >= 250.0)
-                            {
-                                lastAcquireAttemptTs = nowTs;
-                                VjdStatus statusBefore = _vjoy.LastKnownStatus;
-                                bool reacquired = _vjoy.ForceReacquire(profile.vjoyTarget.deviceId);
-                                _vjoyUiRefreshNeeded = true;
-                                _diag.RecordVJoyEvent(
-                                    string.Format("Self-heal ForceReacquire(#{0}) => {1} (before={2}, after={3}, mode={4})",
-                                        profile.vjoyTarget.deviceId, reacquired, statusBefore, _vjoy.LastKnownStatus, _vjoy.ApplyModeName),
-                                    true, (int)_vjoy.LastKnownStatus, _vjoy.ApplyModeName);
-
-                                if (reacquired)
-                                {
-                                    vjoyOk = _vjoy.ApplyState(outState);
-                                }
-                            }
-                        }
-
-                        // Check optional ManualToggle gamepad combo (default: Back + RightThumb / R3)
-                        CheckOverlayToggleCombo(inputState);
-
-                        _latestInput = inputState;
-                        _latestOutput = outState;
-
-                        long tickEnd = Stopwatch.GetTimestamp();
-                        _diag.RecordWorkerTick(
-                            tickStart,
-                            tickEnd,
-                            inputState.IsConnected,
-                            inputState.RawErrorCode,
-                            inputState.ActiveSlotIndex,
-                            inputState.PacketNumber,
-                            inputState.GetAxis("LeftThumbX"),
-                            inputState.GetAxis("LeftThumbY"),
-                            inputState.GetAxis("RightThumbX"),
-                            inputState.GetAxis("RightThumbY"),
-                            vjoyOk,
-                            _vjoy.AcquiredDeviceId,
-                            (int)_vjoy.LastKnownStatus,
-                            _vjoy.ApplyModeName,
-                            _engine.IsPaused);
                     }
-                    else
+                    catch (Exception ex)
                     {
-                        long tickEnd = Stopwatch.GetTimestamp();
-                        _diag.RecordWorkerTick(tickStart, tickEnd, false, 0, -1, 0, 0, 0, 0, 0, true, _vjoy.AcquiredDeviceId, (int)_vjoy.LastKnownStatus, _vjoy.ApplyModeName, _engine.IsPaused);
+                        _diag.RecordException("WorkerLoop", ex, true);
+                        sleepMs = 50;
                     }
-                }
-                catch (Exception ex)
-                {
-                    _diag.RecordException("WorkerLoop", ex, true);
-                    sleepMs = 50;
-                }
 
-                Thread.Sleep(sleepMs);
+                    Thread.Sleep(sleepMs);
+                }
+            }
+            finally
+            {
+                if (timerPeriodSet)
+                {
+                    try { timeEndPeriod(1); } catch { }
+                }
             }
         }
 

@@ -646,7 +646,7 @@ namespace GamepadToHotas
 
             var sb = new StringBuilder(8192);
             sb.AppendLine("========================================================================");
-            sb.AppendLine("GamepadToHotas Diagnostic Snapshot");
+            sb.AppendLine("GamepadToHotas Diagnostic Snapshot (" + AppVersion.Current + ")");
             sb.AppendLine("========================================================================");
             sb.AppendFormat("LocalTime       : {0:yyyy-MM-dd HH:mm:ss.fff} (UTC {1:yyyy-MM-dd HH:mm:ss.fff})", nowLocal, nowUtc).AppendLine();
             sb.AppendFormat("Reason          : {0}", reasonTag).AppendLine();
@@ -671,7 +671,7 @@ namespace GamepadToHotas
 
             sb.AppendLine();
             sb.AppendLine("[Current Pipeline Health]");
-            sb.AppendFormat("WorkerLoop      : TotalTicks={0} | LastTickAge={1:0.1}ms | MaxTickMs={2:0.1}ms | Hitches(>=50ms)={3} | Stalls(>=500ms)={4}",
+            sb.AppendFormat("WorkerLoop      : TotalTicks={0} | LastTickAge={1:0.0}ms | MaxTickMs={2:0.0}ms | Hitches(>=50ms)={3} | Stalls(>=500ms)={4}",
                 Interlocked.Read(ref _totalWorkerTicks),
                 workerAgeMs,
                 _maxObservedTickMs,
